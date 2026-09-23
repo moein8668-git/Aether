@@ -92,6 +92,7 @@ pub struct WgTunnel {
     pub aethernoize: Arc<AetherNoizeConfig>,
     pub client_id: [u8; 3],
     pub local_ipv4: Ipv4Addr,
+    health_probe_ip: Option<Ipv4Addr>,
 }
 
 pub struct EstablishedSession {
@@ -129,6 +130,7 @@ impl WgTunnel {
             aethernoize: cfg.aethernoize.clone(),
             client_id: cfg.client_id,
             local_ipv4: cfg.local_ipv4,
+            health_probe_ip: Some(Ipv4Addr::new(8, 8, 8, 8)),
         })
     }
 
@@ -148,7 +150,13 @@ impl WgTunnel {
             aethernoize,
             client_id: session.client_id,
             local_ipv4,
+            health_probe_ip: Some(Ipv4Addr::new(8, 8, 8, 8)),
         }
+    }
+
+    pub fn with_health_probe_ip(mut self, probe_ip: Option<Ipv4Addr>) -> Self {
+        self.health_probe_ip = probe_ip;
+        self
     }
 
     pub async fn run(self, mut outbound_rx: mpsc::Receiver<Vec<u8>>) -> Result<()> {
@@ -168,6 +176,7 @@ impl WgTunnel {
         let client_id_h = self.client_id;
         let peer = self.peer;
         let local_ipv4 = self.local_ipv4;
+        let health_probe_ip = self.health_probe_ip;
 
         let last_valid_rx: Arc<StdMutex<Instant>> = Arc::new(StdMutex::new(Instant::now()));
         let last_valid_rx_r = last_valid_rx.clone();
@@ -289,6 +298,10 @@ impl WgTunnel {
 
         let stale_timeout = wg_stale_timeout();
         let health_task = tokio::spawn(async move {
+            let Some(probe_ip) = health_probe_ip else {
+                std::future::pending::<()>().await;
+                unreachable!();
+            };
             let mut out_buf = vec![0u8; MAX_PACKET];
             loop {
                 tokio::time::sleep(health_check_pause()).await;
@@ -305,7 +318,7 @@ impl WgTunnel {
                     ));
                 }
 
-                let probe = build_dataplane_probe(local_ipv4);
+                let probe = build_dataplane_probe(local_ipv4, probe_ip);
                 let mut tunn = tunn_h.lock().await;
                 if let Err(e) =
                     send_dataplane_probe(&sock_h, &mut tunn, &client_id_h, &probe, &mut out_buf)
@@ -401,7 +414,7 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn build_dataplane_probe(src: Ipv4Addr) -> Vec<u8> {
+fn build_dataplane_probe(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
     let dns = build_dns_query();
     let udp_len = 8 + dns.len();
     let total_len = 20 + udp_len;
@@ -416,7 +429,7 @@ fn build_dataplane_probe(src: Ipv4Addr) -> Vec<u8> {
     pkt.push(17);
     pkt.extend_from_slice(&[0x00, 0x00]);
     pkt.extend_from_slice(&src.octets());
-    pkt.extend_from_slice(&Ipv4Addr::new(8, 8, 8, 8).octets());
+    pkt.extend_from_slice(&dst.octets());
     let csum = ipv4_checksum(&pkt[0..20]);
     pkt[10..12].copy_from_slice(&csum.to_be_bytes());
     let sport: u16 = rand::rng().random_range(20000..60000);
@@ -457,10 +470,11 @@ async fn verify_dataplane(
     tunn: &mut Tunn,
     client_id: &[u8; 3],
     local_ipv4: Ipv4Addr,
+    probe_ip: Ipv4Addr,
     start: Instant,
     deadline: Instant,
 ) -> Result<Duration> {
-    let probe = build_dataplane_probe(local_ipv4);
+    let probe = build_dataplane_probe(local_ipv4, probe_ip);
     let mut out_buf = vec![0u8; MAX_PACKET];
     let mut recv_buf = vec![0u8; MAX_PACKET];
     let mut tmp_buf = vec![0u8; MAX_PACKET];
@@ -557,7 +571,34 @@ pub async fn verify_endpoint_keep_session(
     timeout: Duration,
     keepalive: Option<u16>,
 ) -> Result<(Duration, EstablishedSession)> {
-    let data_check = std::env::var("AETHER_WG_NO_DATA_CHECK").is_err();
+    verify_endpoint_keep_session_custom(
+        peer,
+        private_key,
+        peer_public,
+        client_id,
+        local_ipv4,
+        aethernoize,
+        timeout,
+        keepalive,
+        None,
+        Some(Ipv4Addr::new(8, 8, 8, 8)),
+    )
+    .await
+}
+
+pub async fn verify_endpoint_keep_session_custom(
+    peer: SocketAddr,
+    private_key: [u8; 32],
+    peer_public: [u8; 32],
+    client_id: [u8; 3],
+    local_ipv4: Ipv4Addr,
+    aethernoize: &AetherNoizeConfig,
+    timeout: Duration,
+    keepalive: Option<u16>,
+    preshared_key: Option<[u8; 32]>,
+    probe_ip: Option<Ipv4Addr>,
+) -> Result<(Duration, EstablishedSession)> {
+    let data_check = std::env::var("AETHER_WG_NO_DATA_CHECK").is_err() && probe_ip.is_some();
     log::trace!(
         "[wg] verify {} obf={} data_check={}",
         peer,
@@ -580,7 +621,7 @@ pub async fn verify_endpoint_keep_session(
     let mut tunn = Tunn::new(
         local_secret,
         peer_pk,
-        None,
+        preshared_key,
         Some(keepalive.unwrap_or(25)),
         0,
         None,
@@ -634,7 +675,7 @@ pub async fn verify_endpoint_keep_session(
                         let elapsed = start.elapsed();
                         log::trace!("[wg] handshake done in {:?}", elapsed);
                         if data_check {
-                            let dp_elapsed = verify_dataplane(&sock, &mut tunn, &client_id, local_ipv4, start, deadline).await?;
+                            let dp_elapsed = verify_dataplane(&sock, &mut tunn, &client_id, local_ipv4, probe_ip.unwrap(), start, deadline).await?;
                             return Ok((dp_elapsed, EstablishedSession {
                                 tunn: Arc::new(Mutex::new(Box::new(tunn))),
                                 sock: Arc::new(sock),
@@ -659,7 +700,7 @@ pub async fn verify_endpoint_keep_session(
                         let elapsed = start.elapsed();
                         log::trace!("[wg] handshake success in {:?}", elapsed);
                         if data_check {
-                            let dp_elapsed = verify_dataplane(&sock, &mut tunn, &client_id, local_ipv4, start, deadline).await?;
+                            let dp_elapsed = verify_dataplane(&sock, &mut tunn, &client_id, local_ipv4, probe_ip.unwrap(), start, deadline).await?;
                             return Ok((dp_elapsed, EstablishedSession {
                                 tunn: Arc::new(Mutex::new(Box::new(tunn))),
                                 sock: Arc::new(sock),
@@ -873,8 +914,9 @@ mod tests {
     #[test]
     fn every_health_probe_is_a_fresh_packet() {
         let local = Ipv4Addr::new(172, 16, 0, 2);
-        let distinct: std::collections::HashSet<Vec<u8>> =
-            (0..16).map(|_| build_dataplane_probe(local)).collect();
+        let distinct: std::collections::HashSet<Vec<u8>> = (0..16)
+            .map(|_| build_dataplane_probe(local, Ipv4Addr::new(8, 8, 8, 8)))
+            .collect();
         assert!(
             distinct.len() > 1,
             "the probe must not repeat byte for byte"

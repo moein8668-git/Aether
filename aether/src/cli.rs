@@ -69,6 +69,8 @@ WARP-in-WARP endpoints:
   alongside is optional.
   --wiw-outer <ip:port>    the outer hop, the one your network sees
   --wiw-inner <ip:port>    the inner hop, reached through the outer one
+  --wiw-inner-config <path>
+                           use a WireGuard .conf for the inner hop
   --wiw-peers <out[,in]>   both hops in one value, or only the outer one
   --wiw-scan               scan for both, ignoring any endpoint left in the
                            environment
@@ -459,6 +461,7 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--wiw-inner" | "--gool-inner" | "--inner-peer" => {
                 set("AETHER_WIW_INNER_PEER", next_value!())
             }
+            "--wiw-inner-config" => set("AETHER_WIW_INNER_CONFIG", next_value!()),
             "--wiw-peers" | "--gool-peers" => set("AETHER_WIW_PEERS", next_value!()),
             "--wiw-scan" | "--gool-scan" => set("AETHER_WIW_PEERS", "auto"),
 

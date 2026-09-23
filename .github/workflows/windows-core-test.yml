@@ -1,0 +1,60 @@
+name: Windows Aether core test
+
+on:
+  push:
+    branches:
+      - codex/wiw-custom-inner-test
+    paths:
+      - .github/workflows/windows-core-test.yml
+      - aether/Cargo.toml
+      - aether/Cargo.lock
+      - aether/src/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-aether-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: aether
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Select Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install CMake and Ninja
+        uses: lukka/get-cmake@latest
+
+      - name: Install NASM
+        uses: ilammy/setup-nasm@v1
+
+      - name: Build Windows x86_64 core binary
+        run: cargo build --locked --bin aether
+
+      - name: Check custom inner config option
+        shell: pwsh
+        run: |
+          $helpText = & .\target\debug\aether.exe --help
+          if ($LASTEXITCODE -ne 0 -or -not ($helpText -match '--wiw-inner-config')) {
+            throw 'The custom inner WireGuard option is missing from the built binary.'
+          }
+
+      - name: Upload test binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: aether-windows-x86_64-core
+          path: aether/target/debug/aether.exe
+          if-no-files-found: error
+          retention-days: 1

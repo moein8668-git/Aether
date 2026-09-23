@@ -7,6 +7,7 @@ pub mod bridges;
 pub mod cli;
 pub mod config;
 pub mod consts;
+pub mod custom_wg;
 pub mod dns;
 pub mod egress;
 pub mod error;
@@ -134,11 +135,13 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     // A malformed address is worth reporting before an account is provisioned.
     let pinned_wiw = wiw_endpoints_from_env()?;
     let pinned_mim = mim_endpoints_from_env()?;
+    let custom_inner_path = env_value("AETHER_WIW_INNER_CONFIG");
 
     let protocol = match std::env::var("AETHER_PROTOCOL") {
         Ok(v) => Protocol::parse(&v),
         // Naming a warp-in-warp hop only makes sense for warp-in-warp.
         Err(_) if !pinned_wiw.is_empty() => Protocol::WarpInWarp,
+        Err(_) if custom_inner_path.is_some() => Protocol::WarpInWarp,
         Err(_) if !pinned_mim.is_empty() => Protocol::MasqueInMasque,
         Err(_)
             if std::env::var("AETHER_PEER").is_ok() || std::env::var("AETHER_WG_PEER").is_ok() =>
@@ -161,6 +164,12 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
             "[-] the warp-in-warp endpoints you set are ignored on {}; they only apply to --gool",
             protocol.label()
         );
+    }
+
+    if protocol != Protocol::WarpInWarp && custom_inner_path.is_some() {
+        return Err(AetherError::Other(
+            "--wiw-inner-config only applies to --gool".into(),
+        ));
     }
 
     if protocol != Protocol::MasqueInMasque && !pinned_mim.is_empty() {
@@ -256,16 +265,30 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         }
         Protocol::WarpInWarp => {
             let primary_path = warp_config_path(&base_config);
-            let secondary_path = derive_sibling_path(&primary_path, "secondary");
+            let custom_inner = custom_inner_path
+                .as_ref()
+                .map(|path| custom_wg::Config::load(std::path::Path::new(path)))
+                .transpose()?;
             let primary = load_or_provision_warp(&primary_path).await?;
-            let secondary = load_or_provision_warp(&secondary_path).await?;
-            log::info!(
-                "[+] outer device={} ipv4={} | inner device={} ipv4={}",
-                primary.device_id,
-                primary.ipv4,
-                secondary.device_id,
-                secondary.ipv4
-            );
+            let secondary = if let Some(config) = custom_inner {
+                let path = custom_inner_path.as_deref().unwrap_or_default();
+                log::info!(
+                    "[+] outer WARP device={} | custom inner WireGuard config={path}",
+                    primary.device_id
+                );
+                InnerHop::Custom(config)
+            } else {
+                let secondary_path = derive_sibling_path(&primary_path, "secondary");
+                let identity = load_or_provision_warp(&secondary_path).await?;
+                log::info!(
+                    "[+] outer device={} ipv4={} | inner device={} ipv4={}",
+                    primary.device_id,
+                    primary.ipv4,
+                    identity.device_id,
+                    identity.ipv4
+                );
+                InnerHop::Warp(identity)
+            };
             run_gool(primary, secondary, listen).await
         }
         Protocol::MasqueInMasque => {
@@ -477,13 +500,27 @@ fn wiw_endpoints_with_fallback(lookup: &dyn Fn(&str) -> Option<String>) -> Resul
     chosen.checked()
 }
 
+#[derive(Clone)]
+enum InnerHop {
+    Warp(account::Identity),
+    Custom(custom_wg::Config),
+}
+
 async fn run_gool(
     primary: account::Identity,
-    secondary: account::Identity,
+    secondary: InnerHop,
     listen: SocketAddr,
 ) -> Result<()> {
     // Scanning is what happens unless somebody named an endpoint themselves.
-    let pinned = wiw_endpoints_with_fallback(&env_value)?;
+    let mut pinned = wiw_endpoints_with_fallback(&env_value)?;
+    if let InnerHop::Custom(config) = &secondary {
+        if pinned.inner.is_some() && pinned.inner != Some(config.endpoint) {
+            return Err(AetherError::Other(
+                "--wiw-inner conflicts with the endpoint in --wiw-inner-config".into(),
+            ));
+        }
+        pinned.inner = Some(config.endpoint);
+    }
 
     match (pinned.outer, pinned.inner) {
         (Some(outer), Some(inner)) => log::info!(
@@ -2464,19 +2501,59 @@ fn spawn_http_proxy(
     }))
 }
 
+struct WgHop {
+    private_key: [u8; 32],
+    peer_public_key: [u8; 32],
+    preshared_key: Option<[u8; 32]>,
+    ipv4: String,
+    ipv6: String,
+    client_id: [u8; 3],
+    probe_ip: Option<Ipv4Addr>,
+}
+
+impl WgHop {
+    fn warp(identity: &account::Identity) -> Result<Self> {
+        Ok(Self {
+            private_key: identity.private_key_bytes()?,
+            peer_public_key: identity.peer_public_key_bytes()?,
+            preshared_key: None,
+            ipv4: identity.ipv4.clone(),
+            ipv6: identity.ipv6.clone(),
+            client_id: identity.client_id,
+            probe_ip: Some(Ipv4Addr::new(8, 8, 8, 8)),
+        })
+    }
+
+    fn custom(config: &custom_wg::Config) -> Self {
+        Self {
+            private_key: config.private_key,
+            peer_public_key: config.peer_public_key,
+            preshared_key: config.preshared_key,
+            ipv4: config.ipv4.clone(),
+            ipv6: config.ipv6.clone(),
+            client_id: [0; 3],
+            probe_ip: if std::env::var("AETHER_WG_NO_DATA_CHECK").is_ok() {
+                None
+            } else {
+                config.probe_ip
+            },
+        }
+    }
+}
+
 async fn establish_wg(
-    identity: &account::Identity,
+    hop: &WgHop,
     peer: SocketAddr,
     mtu: usize,
     obfuscate: bool,
-    keepalive: u16,
+    keepalive: Option<u16>,
     label: &'static str,
 ) -> Result<(netstack::StackHandle, TunnelExit)> {
-    let private_key = identity.private_key_bytes()?;
-    let peer_public = identity.peer_public_key_bytes()?;
-
-    let ipv4: std::net::Ipv4Addr = identity
+    let ipv4: Ipv4Addr = hop
         .ipv4
+        .split('/')
+        .next()
+        .unwrap_or(&hop.ipv4)
         .parse()
         .map_err(|_| AetherError::Other("invalid ipv4".into()))?;
 
@@ -2486,20 +2563,26 @@ async fn establish_wg(
         aethernoize::from_profile("off")
     };
 
-    log::info!("[*] [{label}] validating WireGuard tunnel with {peer} (handshake + data-plane)...");
-    let (_, session) = wireguard::verify_endpoint_keep_session(
+    log::info!("[*] [{label}] validating WireGuard tunnel with {peer}...");
+    let (_, session) = wireguard::verify_endpoint_keep_session_custom(
         peer,
-        private_key,
-        peer_public,
-        identity.client_id,
+        hop.private_key,
+        hop.peer_public_key,
+        hop.client_id,
         ipv4,
         &profile,
         wg_tunnel_validate_timeout(),
-        Some(keepalive),
+        keepalive,
+        hop.preshared_key,
+        hop.probe_ip,
     )
     .await
     .map_err(|e| AetherError::Other(format!("[{label}] tunnel failed validation: {e}")))?;
-    log::info!("[+] [{label}] wireguard tunnel validated (end-to-end data confirmed)");
+    if hop.probe_ip.is_some() && std::env::var("AETHER_WG_NO_DATA_CHECK").is_err() {
+        log::info!("[+] [{label}] wireguard tunnel validated (end-to-end data confirmed)");
+    } else {
+        log::info!("[+] [{label}] wireguard handshake validated; data-plane check skipped");
+    }
 
     let (outbound_tx, outbound_rx) = tokio::sync::mpsc::channel(sysprofile::channel_capacity());
     let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(sysprofile::channel_capacity());
@@ -2509,8 +2592,9 @@ async fn establish_wg(
         std::sync::Arc::new(profile),
         inbound_tx,
         ipv4,
-    );
-    let stack = netstack::spawn(&identity.ipv4, &identity.ipv6, mtu, inbound_rx, outbound_tx)?;
+    )
+    .with_health_probe_ip(hop.probe_ip);
+    let stack = netstack::spawn(&hop.ipv4, &hop.ipv6, mtu, inbound_rx, outbound_tx)?;
 
     let exit = tokio::spawn(async move {
         match tunnel.run(outbound_rx).await {
@@ -2599,7 +2683,7 @@ async fn spawn_udp_forwarder(
 
 async fn run_warp_in_warp(
     primary: account::Identity,
-    secondary: account::Identity,
+    secondary: InnerHop,
     peer: SocketAddr,
     inner_peer: SocketAddr,
     listen: SocketAddr,
@@ -2612,22 +2696,39 @@ async fn run_warp_in_warp(
     }
 
     let mut tasks = TaskGuard::new();
+    let outer_hop = WgHop::warp(&primary)?;
 
     log::info!("[*] establishing outer WARP tunnel to {peer}...");
     let (outer_stack, mut outer_exit) =
-        establish_wg(&primary, peer, TUNNEL_MTU, true, 5, "outer").await?;
+        establish_wg(&outer_hop, peer, TUNNEL_MTU, true, Some(5), "outer").await?;
     tasks.push(outer_exit.abort_handle());
 
     let (forwarder, _forwarder_guard) = spawn_udp_forwarder(&outer_stack, inner_peer).await?;
     log::info!("[+] inner endpoint {inner_peer} tunneled through outer warp via {forwarder}");
 
-    log::info!("[*] establishing inner WARP tunnel (warp-in-warp)...");
-    let (inner_stack, mut inner_exit) =
-        establish_wg(&secondary, forwarder, INNER_MTU, false, 20, "inner").await?;
+    log::info!("[*] establishing inner WireGuard tunnel...");
+    let (inner_hop, inner_keepalive) = match &secondary {
+        InnerHop::Warp(identity) => (WgHop::warp(identity)?, Some(20)),
+        InnerHop::Custom(config) => (WgHop::custom(config), config.keepalive),
+    };
+    let (inner_stack, mut inner_exit) = establish_wg(
+        &inner_hop,
+        forwarder,
+        INNER_MTU,
+        false,
+        inner_keepalive,
+        "inner",
+    )
+    .await?;
     tasks.push(inner_exit.abort_handle());
 
     let policy = exitloc::Policy::from_env();
-    exitloc::settle(&inner_stack, &policy, "warp-in-warp").await?;
+    let exit_label = if matches!(secondary, InnerHop::Custom(_)) {
+        "warp-to-wireguard"
+    } else {
+        "warp-in-warp"
+    };
+    exitloc::settle(&inner_stack, &policy, exit_label).await?;
     let policy_stack = inner_stack.clone();
 
     let socks_listener = socks::bind_listener("socks5", listen).await?;
